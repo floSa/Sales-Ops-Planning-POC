@@ -124,8 +124,50 @@ st.set_page_config(page_title="Prévision des ventes", layout="wide",
 st.markdown(f"""
 <style>
   html, body, [class*="css"] {{ font-family: Arial, sans-serif; }}
-  .stApp {{ background: {BG}; }}
+  /* Fond posé sur TOUTE la chaîne de conteneurs, pas seulement .stApp : sinon
+     le fond BLANC PAR DÉFAUT du navigateur (html/body) peut apparaître pendant
+     le scroll — typiquement lors du "rebond élastique" en haut de page (Windows/
+     trackpad) ou d'un repaint qui n'a pas encore rattrapé le nouveau scroll —
+     et couper le contenu d'une bande blanche. Symptôme rapporté : une bande
+     blanche traversant un graphique pendant le scroll, invisible en capture
+     statique (elle n'apparaît que pendant le geste de scroll lui-même). */
+  html, body {{ background: {BG} !important; }}
+  .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"],
+  [data-testid="stMainBlockContainer"] {{ background: {BG} !important; }}
+  /* Bande blanche fine en haut de CHAQUE page — bug documenté de Streamlit :
+     masquer stToolbar (les boutons) ne masque pas le conteneur stHeader
+     lui-même, qui reste dans le flux et laisse un liseré blanc résiduel
+     (cf. discuss.streamlit.io "Thin white space on top even after hiding
+     header"). Chez nous stHeader est TOUJOURS vide (vérifié en inspectant le
+     DOM, sidebar ouverte ou repliée) — on peut donc le masquer entièrement
+     sans rien perdre. Le bouton de réouverture de la sidebar ne vit pas
+     dedans, et de toute façon la sidebar reste forcée visible en permanence
+     (règle plus bas) : ce bouton ne s'affiche jamais chez nous. */
+  [data-testid="stHeader"] {{ display: none !important; }}
   [data-testid="stToolbar"] {{ display: none; }}
+  /* Le contenu principal ET la nav de la sidebar réservaient encore ~96px/60px
+     de marge en haut pour laisser la place à l'en-tête qu'on vient de masquer
+     -> tout le contenu partait inutilement bas. On ramène à 0,4 cm, un léger
+     souffle plutôt qu'un vide. Le bloc stSidebarHeader (bouton de repli +
+     emplacement logo) est masqué entièrement : le bouton de repli n'a de toute
+     façon plus d'effet, la sidebar étant forcée visible en permanence ci-dessous. */
+  [data-testid="stMainBlockContainer"] {{ padding-top: 0.4cm !important; }}
+  [data-testid="stSidebarHeader"] {{ display: none !important; }}
+  /* "Guide" (1er lien de nav) démarrait à 2px du haut, quasi collé au bord —
+     trop près, on le descend pour aligner avec le titre de la page (15px). */
+  [data-testid="stSidebarNav"] {{ padding-top: 13px !important; }}
+  [data-testid="stSidebarUserContent"] {{ padding-top: 0.4cm !important; }}
+  /* Ce bloc <style> (le nôtre, injecté via st.markdown) est le tout premier
+     élément de CHAQUE page — hauteur nulle, mais Streamlit range ses éléments
+     en flex column avec un gap de 16px ENTRE CHAQUE ENFANT, y compris après
+     un enfant de hauteur nulle. Résultat : 16px de vide en plus avant le titre
+     de page, en plus du padding-top ci-dessus (mesuré : 15px + 16px = 31px).
+     display:contents essayé d'abord : ÇA NE MARCHE PAS, ça "promeut" l'enfant
+     au lieu de l'éliminer -> le gap se reforme un niveau plus bas. display:none
+     retire vraiment l'élément du calcul du flex (contribution nulle au gap) ;
+     un <style> continue de s'appliquer même avec un parent display:none. */
+  [data-testid="stMainBlockContainer"] > div > [data-testid="stElementContainer"]:first-child:has(style) {{
+      display: none !important; }}
   /* Bouton pour RÉOUVRIR la sidebar quand elle est repliée (stExpandSidebarButton) :
      son icône est en gris clair (fadedText60) posée sur notre fond clair -> quasi
      invisible, la sidebar semblait impossible à récupérer. On en fait une pastille
@@ -331,6 +373,35 @@ def load_results(scenario: int):
     ec = config.RESULTS_DIR / "ecarts" / f"ecarts_scenario{scenario}.csv"
     r["ecarts"] = pd.read_csv(ec) if ec.exists() else None
     return r
+
+
+@st.cache_resource
+def load_wape_grains(scenario: int):
+    """WAPE du modèle hybride à trois grains d'agrégation, calculé sur le
+    backtest. Le summary.csv ne donne que le grain le plus fin (produit×jour,
+    ~69 %), inadapté comme KPI de fiabilité d'une prévision de CA : à ce grain
+    l'erreur est du bruit pur. En remontant au grain de pilotage (magasin×jour)
+    puis au réseau, les aléas se compensent et l'erreur chute (~17 %, ~9 %).
+    Renvoie None si le backtest détaillé n'est pas disponible."""
+    p = config.RESULTS_DIR / "backtest" / f"scenario{scenario}" / "results.parquet"
+    if not p.exists():
+        return None
+    df = pd.read_parquet(p, columns=["store_id", "date", "y_true", "pred_hyb"])
+
+    def _wape(g):
+        denom = g["y_true"].abs().sum()
+        return float(g["pred_hyb"].sub(g["y_true"]).abs().sum() / denom) if denom else None
+
+    sd = df.groupby(["store_id", "date"], as_index=False).agg(
+        y_true=("y_true", "sum"), pred_hyb=("pred_hyb", "sum"))
+    net = df.groupby("date", as_index=False).agg(
+        y_true=("y_true", "sum"), pred_hyb=("pred_hyb", "sum"))
+    # WAPE au grain jour, magasin par magasin : permet d'afficher un KPI qui
+    # suit le magasin sélectionné dans la sidebar (au lieu d'une valeur réseau
+    # figée, qui donne l'impression que le KPI ne réagit pas).
+    par_magasin = {s: _wape(g) for s, g in sd.groupby("store_id")}
+    return {"produit_jour": _wape(df), "magasin_jour": _wape(sd),
+            "reseau": _wape(net), "par_magasin": par_magasin}
 
 
 # Cache manuel léger (clé = id() des objets stables + signature bon marché des
@@ -662,8 +733,10 @@ def page_ca():
         read="Les <b>barres</b> = le CA net prévu mois par mois&nbsp;; la <b>zone ombrée</b> = la "
              "fourchette P10–P90 (dans 8 cas sur 10, le réel tombe dedans). Le KPI "
              "<b>Erreur moyenne (WAPE)</b> est un taux d'<b>erreur</b>&nbsp;: plus il est bas, "
-             "meilleure est la prévision. Si vous testez des ajustements (encart en bas), une "
-             "<b>ligne orange</b> apparaît pour montrer la prévision d'origine.",
+             "meilleure est la prévision. Il est affiché au grain <b>magasin</b> (celui de la "
+             "décision)&nbsp;; au grain le plus fin — un produit un jour donné — l'erreur est bien "
+             "plus élevée, mais ces aléas se compensent dès qu'on agrège. Si vous testez des "
+             "ajustements (encart en bas), une <b>ligne orange</b> montre la prévision d'origine.",
         good="Une fourchette resserrée autour de la prévision (les aléas se compensent au cumul), une "
              "erreur nettement sous celle de la prévision naïve, et un profil mensuel cohérent avec "
              "la saison.")
@@ -672,8 +745,27 @@ def page_ca():
     ca_scn, ca_ref = cv.ca_net.sum(), cbv.ca_net.sum()
     delta = ca_scn / ca_ref - 1 if ca_ref else 0
     ajuste = abs(delta) > 1e-9        # l'utilisateur a-t-il modifié quelque chose ?
-    err_main, err_sub = "—", ""
-    if ctx["RES"]["summary"] is not None:
+    # KPI fiabilité : on affiche le WAPE au grain de PILOTAGE (magasin×jour),
+    # celui qui décrit vraiment la fiabilité d'une prévision de CA. Le grain
+    # produit×jour (~69 %) est du bruit pur et effraie à tort ; on le garde en
+    # sous-titre pour rester transparent. Fallback sur le summary si le backtest
+    # détaillé n'est pas là.
+    err_main, err_sub, err_lbl = "—", "", "Erreur moyenne (WAPE) — par magasin"
+    grains = load_wape_grains(ctx["scenario"])
+    if grains is not None and grains["magasin_jour"] is not None:
+        sel = ctx["sel_store"]
+        if sel != "Tous" and grains["par_magasin"].get(sel) is not None:
+            # magasin précis : WAPE de CE magasin (grain jour), avec le réseau en repère
+            err_lbl = f"Erreur moyenne (WAPE) — {sel}"
+            err_main = pct(grains["par_magasin"][sel])
+            err_sub = f"{pct(grains['magasin_jour'])} en moyenne sur le réseau"
+        else:
+            # réseau entier : grain de pilotage, avec réseau/jour et produit-jour en repères
+            parts = [f"{pct(grains['reseau'])} à l'échelle réseau"] if grains["reseau"] else []
+            parts.append(f"{pct(grains['produit_jour'])} au grain produit-jour, le plus fin")
+            err_main = pct(grains["magasin_jour"])
+            err_sub = " · ".join(parts)
+    elif ctx["RES"]["summary"] is not None:
         s = ctx["RES"]["summary"]
         wh = s.loc[s.modele == "hybride", "WAPE"].iloc[0]
         wn = s.loc[s.modele == "naive_saiso", "WAPE"].iloc[0]
@@ -703,7 +795,7 @@ def page_ca():
                     f'{eur(ca_scn / max(tr, 1), 2)}</div></div>', unsafe_allow_html=True)
     # KPI 3 — ATTENTION : le WAPE est une ERREUR. L'ancien libellé « Fiabilité :
     # 69,4 % » se lisait « fiable à 69 % » alors que c'est l'inverse.
-    k3.markdown(f'<div class="kpi"><div class="kpi-l">Erreur moyenne (WAPE)</div>'
+    k3.markdown(f'<div class="kpi"><div class="kpi-l">{err_lbl}</div>'
                 f'<div class="kpi-v">{err_main}</div>'
                 f'<div class="kpi-d" style="color:{MUTED}">plus c\'est bas, mieux c\'est · '
                 f'{err_sub}</div></div>', unsafe_allow_html=True)
